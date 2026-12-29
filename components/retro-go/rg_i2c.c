@@ -41,7 +41,10 @@ bool rg_i2c_init(void)
     TRY(i2c_param_config(I2C_NUM_0, &i2c_config));
     TRY(i2c_driver_install(I2C_NUM_0, I2C_MODE_MASTER, 0, 0, 0));
 #ifdef RG_TARGET_M5STACK_CHAIN_CAPTAIN
-    i2c_set_timeout(I2C_NUM_0, 0xFFFFF);
+    // On ESP32-S3 this is an exponent: timeout = 2^N cycles of the 40 MHz I2C clock (max N=31).
+    // 0xFFFFF was rejected and left the ~100us default. N=20 gives ~26ms for clock stretching.
+    if (i2c_set_timeout(I2C_NUM_0, 20) != ESP_OK)
+        RG_LOGW("Could not set I2C timeout\n");
 #endif
     RG_LOGI("I2C driver ready (SDA:%d SCL:%d).\n", i2c_config.sda_io_num, i2c_config.scl_io_num);
     i2c_initialized = true;

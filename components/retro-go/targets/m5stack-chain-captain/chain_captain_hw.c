@@ -13,19 +13,24 @@
 #include <driver/uart.h>
 #include <driver/rtc_io.h>
 #include <esp_sleep.h>
+#include <esp_system.h>
 #include <esp_rom_sys.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
 // ---- I2C Addresses ----
 #define M5PM1_ADDR              0x6E
-#define M5IOE1_ADDR             0x4F
+#define M5IOE1_DEFAULT_ADDR     0x4F  // Fixed by IOEG7 strap on Chain Captain
 #define ES8311_ADDR             0x18
 
 // ---- M5PM1 Registers ----
 #define M5PM1_REG_DEVICE_ID     0x00
+#define M5PM1_REG_PWR_SRC       0x04
+#define M5PM1_REG_WAKE_SRC      0x05
 #define M5PM1_REG_PWR_CFG       0x06
 #define M5PM1_REG_HOLD_CFG      0x07
+#define M5PM1_REG_I2C_CFG       0x09
+#define M5PM1_REG_WDT_CNT       0x0A
 #define M5PM1_REG_SYS_CMD       0x0C
 #define M5PM1_SYS_CMD_OFF       0xA1  // Key 0xA0 | CMD 0x01 (Shutdown)
 #define M5PM1_REG_GPIO_MODE     0x10
@@ -35,7 +40,11 @@
 #define M5PM1_REG_GPIO_PUPD0    0x14
 #define M5PM1_REG_GPIO_FUNC0    0x16
 #define M5PM1_REG_VBAT_L        0x22
+#define M5PM1_REG_VIN_L         0x24
+#define M5PM1_REG_5VINOUT_L     0x26
 #define M5PM1_PWR_CHG_EN        (1 << 0)
+#define M5PM1_PWR_DCDC_EN       (1 << 1) // 3V3_L2: powers both the ESP32-S3 and the M5IOE1
+#define M5PM1_PWR_LDO_EN        (1 << 2) // 3V3_L1: IMU
 #define M5PM1_PWR_BOOST_EN      (1 << 3)
 #define M5PM1_PIN_CHAIN5V_EN    3
 
@@ -52,6 +61,7 @@
 #define M5IOE1_REG_GPIO_DRV_H   0x14
 #define M5IOE1_REG_PWM3_DUTY_L  0x1F  // PWM_CH3 -> PYG11 (TFT_BL_EN)
 #define M5IOE1_REG_PWM3_DUTY_H  0x20
+#define M5IOE1_REG_I2C_CFG      0x23  // [5] WAKE | [4] SPD | [3:0] SLEEP
 #define M5IOE1_REG_PWM_FREQ_L   0x25
 #define M5IOE1_REG_PWM_FREQ_H   0x26
 
@@ -79,12 +89,24 @@
 
 #define M5_I2C_DELAY_US         500
 #define M5_I2C_RETRIES          3
+#define M5_I2C_RETRY_DELAY_MS   50    // Same as M5IOE1_I2C_RETRY_DELAY_MS
+#define M5IOE1_BOOT_TIMEOUT_MS  2000  // Same as M5GFX pmic_ops::ioe1_boot_timeout_ms
 
 static bool board_initialized = false;
+static uint8_t ioe_addr = M5IOE1_DEFAULT_ADDR;
+static bool ioe_present = false;
+static bool ioe_cfg_error = false;
+static char diag_summary[120] = "M5IOE1 status unknown";
+
+// FreeRTOS runs at 100 Hz here: pdMS_TO_TICKS(5) is 0, so always wait at least one tick.
+static void m5_delay_ms(int ms)
+{
+    vTaskDelay(pdMS_TO_TICKS(ms) + 1);
+}
 static bool chain_task_started = false;
 static volatile uint32_t chain_keys_state = 0;
 
-// ---- I2C Helpers with 500us pacing & retries (matching M5PM1 / M5IOE1 official drivers) ----
+// ---- I2C Helpers with 500us pacing & 50ms retries (matching M5PM1 / M5IOE1 official drivers) ----
 static bool m5_i2c_write_bytes(uint8_t addr, uint8_t reg, const uint8_t *data, size_t len)
 {
     for (int attempt = 0; attempt < M5_I2C_RETRIES; attempt++)
@@ -94,7 +116,7 @@ static bool m5_i2c_write_bytes(uint8_t addr, uint8_t reg, const uint8_t *data, s
             esp_rom_delay_us(M5_I2C_DELAY_US);
             return true;
         }
-        vTaskDelay(pdMS_TO_TICKS(5));
+        m5_delay_ms(M5_I2C_RETRY_DELAY_MS);
     }
     return false;
 }
@@ -113,7 +135,7 @@ static bool m5_i2c_read_bytes(uint8_t addr, uint8_t reg, uint8_t *data, size_t l
             esp_rom_delay_us(M5_I2C_DELAY_US);
             return true;
         }
-        vTaskDelay(pdMS_TO_TICKS(5));
+        m5_delay_ms(M5_I2C_RETRY_DELAY_MS);
     }
     return false;
 }
@@ -128,16 +150,26 @@ static void i2c_update_bits(uint8_t addr, uint8_t reg, uint8_t mask, uint8_t val
 {
     int cur = m5_i2c_read_byte(addr, reg);
     if (cur < 0)
-        cur = 0;
+    {
+        // Never write back a guess: assuming 0 would clear the other pins of the same
+        // register (LCD reset shares a register with codec power) or PM1 rail enables.
+        RG_LOGW("I2C read failed (addr=0x%02X reg=0x%02X), register left unchanged\n", addr, reg);
+        if (addr == ioe_addr)
+            ioe_cfg_error = true;
+        return;
+    }
     uint8_t next = ((uint8_t)cur & ~mask) | (value & mask);
-    m5_i2c_write_byte(addr, reg, next);
+    if (!m5_i2c_write_byte(addr, reg, next) && addr == ioe_addr)
+        ioe_cfg_error = true;
 }
 
 static void ioe_set_pin_reg(uint8_t reg_l, uint8_t reg_h, int pin, bool set)
 {
+    if (!ioe_present)
+        return;
     uint8_t reg = (pin < 8) ? reg_l : reg_h;
     uint8_t bit = 1 << ((pin < 8) ? pin : (pin - 8));
-    i2c_update_bits(M5IOE1_ADDR, reg, bit, set ? bit : 0);
+    i2c_update_bits(ioe_addr, reg, bit, set ? bit : 0);
 }
 
 static void ioe_pin_output(int pin, bool level)
@@ -154,40 +186,190 @@ static void ioe_pin_write(int pin, bool level)
 
 static int ioe_pin_read(int pin)
 {
+    if (!ioe_present)
+        return -1;
     uint8_t reg = (pin < 8) ? M5IOE1_REG_GPIO_IN_L : M5IOE1_REG_GPIO_IN_H;
-    int val = m5_i2c_read_byte(M5IOE1_ADDR, reg);
+    int val = m5_i2c_read_byte(ioe_addr, reg);
     if (val < 0)
         return -1;
     return (val >> ((pin < 8) ? pin : (pin - 8))) & 1;
 }
 
-static void m5_i2c_scan_bus(void)
+// ---- Quiet single-shot I2C helpers for probing (no error log on NACK) ----
+static esp_err_t m5_i2c_probe(uint8_t addr)
+{
+    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
+    if (!cmd)
+        return ESP_ERR_NO_MEM;
+    i2c_master_start(cmd);
+    i2c_master_write_byte(cmd, (addr << 1) | I2C_MASTER_WRITE, true);
+    i2c_master_stop(cmd);
+    esp_err_t err = i2c_master_cmd_begin(I2C_NUM_0, cmd, pdMS_TO_TICKS(50));
+    i2c_cmd_link_delete(cmd);
+    return err;
+}
+
+static bool m5_i2c_quiet_read(uint8_t addr, uint8_t reg, uint8_t *data, size_t len)
+{
+    esp_err_t err = i2c_master_write_read_device(I2C_NUM_0, addr, &reg, 1, data, len, pdMS_TO_TICKS(50));
+    if (err == ESP_OK)
+        esp_rom_delay_us(M5_I2C_DELAY_US);
+    return err == ESP_OK;
+}
+
+// Wake signal as in M5IOE1_I2C_LEGACY_SEND_WAKE: a dummy read of reg 0x00 puts a
+// START (SDA falling edge) on the bus. A NACK is expected and ignored.
+static void m5_i2c_send_wake(uint8_t addr)
+{
+    uint8_t dummy;
+    m5_i2c_quiet_read(addr, 0x00, &dummy, 1);
+}
+
+static void m5_i2c_scan_bus(const char *when)
 {
     char found[128] = {0};
-    int pos = 0;
+    int pos = 0, timeouts = 0;
     for (uint8_t addr = 0x08; addr <= 0x77; addr++)
     {
-        i2c_cmd_handle_t cmd = i2c_cmd_link_create();
-        if (!cmd)
-            continue;
-        i2c_master_start(cmd);
-        i2c_master_write_byte(cmd, (addr << 1) | I2C_MASTER_WRITE, true);
-        i2c_master_stop(cmd);
-        esp_err_t err = i2c_master_cmd_begin(I2C_NUM_0, cmd, pdMS_TO_TICKS(50));
-        i2c_cmd_link_delete(cmd);
+        esp_err_t err = m5_i2c_probe(addr);
         if (err == ESP_OK)
         {
-            pos += snprintf(found + pos, sizeof(found) - pos, " 0x%02X", addr);
+            if (pos < (int)sizeof(found) - 6)
+                pos += snprintf(found + pos, sizeof(found) - pos, " 0x%02X", addr);
             esp_rom_delay_us(M5_I2C_DELAY_US);
         }
+        else if (err == ESP_ERR_TIMEOUT && ++timeouts >= 4)
+            break; // Bus stuck, don't stall the boot
     }
-    RG_LOGI("I2C bus scan @ 100kHz (SDA=%d SCL=%d):%s\n",
-            RG_GPIO_I2C_SDA, RG_GPIO_I2C_SCL, pos ? found : " (none)");
+    RG_LOGI("M5IOE1 diag: I2C scan %s @ 100kHz (SDA=%d SCL=%d, t=%dms):%s%s\n", when,
+            RG_GPIO_I2C_SDA, RG_GPIO_I2C_SCL, (int)(rg_system_timer() / 1000),
+            pos ? found : " (none)", timeouts ? " [bus timeouts]" : "");
+}
+
+static int m5_reg_or_ff(uint8_t addr, uint8_t reg)
+{
+    return m5_i2c_read_byte(addr, reg) & 0xFF;
+}
+
+static int pm1_read_mv(uint8_t reg)
+{
+    uint8_t b[2];
+    return m5_i2c_read_bytes(M5PM1_ADDR, reg, b, 2) ? (b[0] | (b[1] << 8)) : -1;
+}
+
+static void pm1_log_state(const char *when)
+{
+    int pwr = m5_reg_or_ff(M5PM1_ADDR, M5PM1_REG_PWR_CFG);
+    RG_LOGI("M5IOE1 diag: M5PM1 %s PWR_CFG=0x%02X (CHG=%d DCDC_L2=%d LDO_L1=%d BOOST=%d LED=%d) SRC=0x%02X WAKE=0x%02X HOLD=0x%02X I2C_CFG=0x%02X WDT=0x%02X\n",
+            when, pwr, pwr & 1, (pwr >> 1) & 1, (pwr >> 2) & 1, (pwr >> 3) & 1, (pwr >> 4) & 1,
+            m5_reg_or_ff(M5PM1_ADDR, M5PM1_REG_PWR_SRC), m5_reg_or_ff(M5PM1_ADDR, M5PM1_REG_WAKE_SRC),
+            m5_reg_or_ff(M5PM1_ADDR, M5PM1_REG_HOLD_CFG), m5_reg_or_ff(M5PM1_ADDR, M5PM1_REG_I2C_CFG),
+            m5_reg_or_ff(M5PM1_ADDR, M5PM1_REG_WDT_CNT));
+    RG_LOGI("M5IOE1 diag: M5PM1 %s VBAT=%dmV VIN=%dmV 5VINOUT=%dmV GPIO_IN=0x%02X\n", when,
+            pm1_read_mv(M5PM1_REG_VBAT_L), pm1_read_mv(M5PM1_REG_VIN_L), pm1_read_mv(M5PM1_REG_5VINOUT_L),
+            m5_reg_or_ff(M5PM1_ADDR, M5PM1_REG_GPIO_IN));
+}
+
+// Same check as M5IOE1::_initDevice(): UID and REV must both be readable.
+static bool ioe_identify(uint8_t addr, uint8_t id[3])
+{
+    return m5_i2c_quiet_read(addr, M5IOE1_REG_UID_L, id, 2) &&
+           m5_i2c_quiet_read(addr, M5IOE1_REG_REV, id + 2, 1);
+}
+
+// Alternate addresses and REV rules from the official M5IOE1 driver.
+// Returns the first valid alternate address, or 0.
+static uint8_t ioe_find_alternate(uint8_t id[3], bool verbose)
+{
+    static const uint8_t alts[] = {0x6F, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x50};
+    uint8_t chosen = 0;
+    int acks = 0;
+    for (size_t i = 0; i < sizeof(alts); i++)
+    {
+        uint8_t a = alts[i], tmp[3];
+        if (m5_i2c_probe(a) != ESP_OK)
+            continue;
+        acks++;
+        bool ok = ioe_identify(a, tmp);
+        bool valid = ok && tmp[2] == (a == 0x50 ? 'W' : 'A');
+        if (verbose || valid)
+            RG_LOGW("M5IOE1 alternate address 0x%02X ACKed, REV=0x%02X (%s)\n", a, ok ? tmp[2] : 0xFF,
+                    valid ? "accepted" : "ignored");
+        if (valid && !chosen)
+        {
+            chosen = a;
+            memcpy(id, tmp, 3);
+        }
+    }
+    if (verbose && !acks)
+        RG_LOGI("M5IOE1 alternate addresses 0x50, 0x6F-0x76: no ACK\n");
+    return chosen;
+}
+
+// After a cold power-on the M5IOE1 answers hundreds of ms after the other devices
+// (M5GFX: about 700 ms after app start). Wait for it before touching any rail.
+static bool ioe_wake_and_detect(void)
+{
+    uint8_t id[3] = {0};
+    uint8_t found = 0;
+    int64_t start = rg_system_timer();
+    int waited = 0, attempt = 0, backoff = 50;
+
+    while (true)
+    {
+        attempt++;
+        m5_i2c_send_wake(M5IOE1_DEFAULT_ADDR);
+        m5_delay_ms(10);
+        if (ioe_identify(M5IOE1_DEFAULT_ADDR, id))
+        {
+            found = M5IOE1_DEFAULT_ADDR;
+            break;
+        }
+        waited = (int)((rg_system_timer() - start) / 1000);
+        bool last = waited >= M5IOE1_BOOT_TIMEOUT_MS;
+        if (waited >= 800 || last)
+        {
+            m5_i2c_send_wake(0x6F);
+            m5_delay_ms(10);
+            found = ioe_find_alternate(id, last);
+            if (found || last)
+                break;
+        }
+        if (attempt == 1 || attempt % 5 == 0)
+            RG_LOGI("M5IOE1 not ready at 0x4F (attempt %d, waited %dms)\n", attempt, waited);
+        m5_delay_ms(backoff);
+        if (backoff < 200)
+            backoff *= 2;
+    }
+    waited = (int)((rg_system_timer() - start) / 1000);
+    int now = (int)(rg_system_timer() / 1000);
+
+    if (!found)
+    {
+        snprintf(diag_summary, sizeof(diag_summary),
+                 "M5IOE1 ABSENT after wake - likely hardware/power (waited %dms, %d tries)", waited, attempt);
+        RG_LOGE("%s\n", diag_summary);
+        return false;
+    }
+
+    ioe_addr = found;
+    ioe_present = true;
+    snprintf(diag_summary, sizeof(diag_summary),
+             "M5IOE1 OK at 0x%02X (UID=0x%04X REV=0x%02X, waited %dms, t=%dms, rst=%d)",
+             found, id[0] | (id[1] << 8), id[2], waited, now, (int)esp_reset_reason());
+    RG_LOGI("%s\n", diag_summary);
+
+    // Disable I2C idle sleep, 100 kHz, falling-edge wake (M5GFX / M5Unified do the same).
+    int cfg = m5_reg_or_ff(ioe_addr, M5IOE1_REG_I2C_CFG);
+    m5_i2c_write_byte(ioe_addr, M5IOE1_REG_I2C_CFG, 0x00);
+    m5_delay_ms(10);
+    RG_LOGI("M5IOE1 I2C_CFG 0x%02X -> 0x%02X (auto-sleep off)\n", cfg, m5_reg_or_ff(ioe_addr, M5IOE1_REG_I2C_CFG));
+    return true;
 }
 
 void m5_chain_captain_set_backlight(float level_0_to_1)
 {
-    if (!board_initialized)
+    if (!board_initialized || !ioe_present)
         return;
     if (level_0_to_1 < 0.0f) level_0_to_1 = 0.0f;
     if (level_0_to_1 > 1.0f) level_0_to_1 = 1.0f;
@@ -198,7 +380,7 @@ void m5_chain_captain_set_backlight(float level_0_to_1)
         (uint8_t)(duty12 & 0xFF),
         (uint8_t)((enable ? 0x80 : 0x00) | ((duty12 >> 8) & 0x0F)),
     };
-    m5_i2c_write_bytes(M5IOE1_ADDR, M5IOE1_REG_PWM3_DUTY_L, buf, 2);
+    m5_i2c_write_bytes(ioe_addr, M5IOE1_REG_PWM3_DUTY_L, buf, 2);
     if (enable)
         ioe_set_pin_reg(M5IOE1_REG_GPIO_MODE_L, M5IOE1_REG_GPIO_MODE_H, IOE_PIN_TFT_BL, true);
 }
@@ -243,12 +425,52 @@ void m5_chain_captain_audio_enable(void)
         {0x37, 0x08}, // DAC / Bypass DAC equalizer
     };
 
+    if (!ioe_present)
+        RG_LOGW("M5IOE1 late check at audio init: 0x4F %s\n",
+                m5_i2c_probe(M5IOE1_DEFAULT_ADDR) == ESP_OK ? "now ACKs (too late for LCD)" : "still absent");
+
+    int failed = 0;
     for (size_t i = 0; i < sizeof(es8311_init_regs) / sizeof(es8311_init_regs[0]); i++)
     {
-        m5_i2c_write_byte(ES8311_ADDR, es8311_init_regs[i][0], es8311_init_regs[i][1]);
+        if (!m5_i2c_write_byte(ES8311_ADDR, es8311_init_regs[i][0], es8311_init_regs[i][1]))
+            failed++;
     }
     aw8737a_set_mode(4);
-    RG_LOGI("ES8311 + AW8737A audio initialized.\n");
+    RG_LOGI("M5IOE1 diag: ES8311 + AW8737A audio init done, %d failed writes.\n", failed);
+}
+
+// Enable 5V boost rail (PYG4), LCD power (PYG12), reset (PYG1), backlight (PYG11), codec power (PYG5)
+static bool ioe_enable_rails(void)
+{
+    ioe_cfg_error = false;
+    ioe_pin_output(IOE_PIN_BOOST_EN, true);
+    ioe_pin_output(IOE_PIN_TFT_PWR, true);
+
+    ioe_pin_output(IOE_PIN_TFT_RST, false);
+    m5_delay_ms(10);
+    ioe_pin_write(IOE_PIN_TFT_RST, true);
+    m5_delay_ms(20);
+
+    // Backlight PWM on PYG11 (PWM_CH3 @ 1000 Hz, 2-byte burst write matching M5IOE1.cpp)
+    ioe_pin_output(IOE_PIN_TFT_BL, true);
+    uint8_t pwm_freq[2] = { 1000 & 0xFF, (1000 >> 8) & 0xFF };
+    if (!m5_i2c_write_bytes(ioe_addr, M5IOE1_REG_PWM_FREQ_L, pwm_freq, 2))
+        ioe_cfg_error = true;
+
+    // Codec power
+    ioe_pin_output(IOE_PIN_CODEC_PWR, true);
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    // Read back MODE_L, MODE_H, OUT_L, OUT_H
+    uint8_t r[4] = {0};
+    const uint8_t lo = (1 << IOE_PIN_TFT_RST) | (1 << IOE_PIN_BOOST_EN) | (1 << IOE_PIN_CODEC_PWR);
+    const uint8_t hi = 1 << (IOE_PIN_TFT_PWR - 8); // Backlight pin is PWM, not checked
+    bool ok = m5_i2c_read_bytes(ioe_addr, M5IOE1_REG_GPIO_MODE_L, r, 2) &&
+              m5_i2c_read_bytes(ioe_addr, M5IOE1_REG_GPIO_OUT_L, r + 2, 2) && !ioe_cfg_error &&
+              (r[0] & lo) == lo && (r[1] & hi) == hi && (r[2] & lo) == lo && (r[3] & hi) == hi;
+    RG_LOGI("M5IOE1 rails %s: MODE=0x%02X%02X OUT=0x%02X%02X\n", ok ? "verified" : "NOT verified",
+            r[1], r[0], r[3], r[2]);
+    return ok;
 }
 
 void m5_chain_captain_board_init(void)
@@ -256,16 +478,57 @@ void m5_chain_captain_board_init(void)
     if (board_initialized)
         return;
 
+    RG_LOGI("M5IOE1 diag: firmware v1.0.1-rc1, reset reason %d\n", (int)esp_reset_reason());
     rg_i2c_init();
     vTaskDelay(pdMS_TO_TICKS(20));
 
-    // Diagnostic scan so serial log confirms M5PM1 (0x6E), M5IOE1 (0x4F), ES8311 (0x18)
-    m5_i2c_scan_bus();
-    int pm1_id = m5_i2c_read_byte(M5PM1_ADDR, M5PM1_REG_DEVICE_ID);
-    int ioe_rev = m5_i2c_read_byte(M5IOE1_ADDR, M5IOE1_REG_REV);
-    RG_LOGI("M5PM1 ID=0x%02X, M5IOE1 REV=0x%02X\n", pm1_id & 0xFF, ioe_rev & 0xFF);
+    // Expected: RTC 0x32, IMU 0x68, M5PM1 0x6E, M5IOE1 0x4F. ES8311 0x18 only after PYG5 is on.
+    m5_i2c_scan_bus("before wake");
 
-    // 1. M5PM1 (0x6E): Enable boost, battery charging, and PORT.CHAIN 5V output (GPIO3)
+    // 1. M5PM1 (0x6E): wake it and apply the M5GFX chaincaptain_power_on preamble.
+    m5_i2c_send_wake(M5PM1_ADDR);
+    m5_delay_ms(10);
+    int pm1_id = m5_i2c_read_byte(M5PM1_ADDR, M5PM1_REG_DEVICE_ID);
+    RG_LOGI("M5PM1 ID=0x%02X\n", pm1_id & 0xFF);
+    if (pm1_id >= 0)
+    {
+        pm1_log_state("before");
+        m5_i2c_write_byte(M5PM1_ADDR, M5PM1_REG_I2C_CFG, 0x00); // No I2C idle sleep, 100 kHz
+        m5_i2c_write_byte(M5PM1_ADDR, M5PM1_REG_WDT_CNT, 0x00); // No watchdog
+        // The M5IOE1 shares the 3V3_L2 (DCDC) rail with the ESP32-S3; there is no separate
+        // enable or reset line. Only set the bit if it somehow reads back as off.
+        int pwr = m5_i2c_read_byte(M5PM1_ADDR, M5PM1_REG_PWR_CFG);
+        if (pwr >= 0 && !(pwr & M5PM1_PWR_DCDC_EN))
+        {
+            RG_LOGW("M5IOE1 diag: M5PM1 DCDC (3V3_L2) bit off, enabling it\n");
+            m5_i2c_write_byte(M5PM1_ADDR, M5PM1_REG_PWR_CFG, pwr | M5PM1_PWR_DCDC_EN);
+            m5_delay_ms(50);
+        }
+    }
+
+    // 2. M5IOE1: wake and wait for it to finish booting.
+    bool ioe_ok = ioe_wake_and_detect();
+    m5_i2c_scan_bus("after wake");
+
+    // 3. M5IOE1 rails, retried as a whole if the readback doesn't match.
+    if (ioe_ok)
+    {
+        bool rails_ok = false;
+        for (int i = 0; i < 3 && !rails_ok; i++)
+        {
+            if (i > 0)
+                m5_delay_ms(100);
+            rails_ok = ioe_enable_rails();
+        }
+        if (!rails_ok)
+        {
+            size_t n = strlen(diag_summary);
+            snprintf(diag_summary + n, sizeof(diag_summary) - n, " RAILS?");
+        }
+    }
+
+    // 4. M5PM1: enable boost, battery charging, and PORT.CHAIN 5V output (GPIO3).
+    //    Done after the IOE1 boost rail, as in the official docs and factory firmware.
     i2c_update_bits(M5PM1_ADDR, M5PM1_REG_PWR_CFG, M5PM1_PWR_BOOST_EN | M5PM1_PWR_CHG_EN,
                     M5PM1_PWR_BOOST_EN | M5PM1_PWR_CHG_EN);
     i2c_update_bits(M5PM1_ADDR, M5PM1_REG_GPIO_FUNC0, (0x3 << (M5PM1_PIN_CHAIN5V_EN * 2)), 0);
@@ -278,27 +541,12 @@ void m5_chain_captain_board_init(void)
             m5_i2c_read_byte(M5PM1_ADDR, M5PM1_REG_GPIO_OUT) & 0xFF,
             m5_i2c_read_byte(M5PM1_ADDR, M5PM1_REG_GPIO_DRV) & 0xFF,
             m5_i2c_read_byte(M5PM1_ADDR, M5PM1_REG_GPIO_FUNC0) & 0xFF);
-
-    // 2. M5IOE1 (0x4F): Enable 5V boost rail (PYG4), LCD power (PYG12), reset (PYG1), backlight (PYG11), codec power (PYG5)
-    ioe_pin_output(IOE_PIN_BOOST_EN, true);
-    ioe_pin_output(IOE_PIN_TFT_PWR, true);
-
-    ioe_pin_output(IOE_PIN_TFT_RST, false);
-    vTaskDelay(pdMS_TO_TICKS(10));
-    ioe_pin_write(IOE_PIN_TFT_RST, true);
-    vTaskDelay(pdMS_TO_TICKS(20));
-
-    // Backlight PWM on PYG11 (PWM_CH3 @ 1000 Hz, 2-byte burst write matching M5IOE1.cpp)
-    ioe_pin_output(IOE_PIN_TFT_BL, true);
-    uint8_t pwm_freq[2] = { 1000 & 0xFF, (1000 >> 8) & 0xFF };
-    m5_i2c_write_bytes(M5IOE1_ADDR, M5IOE1_REG_PWM_FREQ_L, pwm_freq, 2);
-
-    // Codec power
-    ioe_pin_output(IOE_PIN_CODEC_PWR, true);
-    vTaskDelay(pdMS_TO_TICKS(100));
+    if (pm1_id >= 0)
+        pm1_log_state("after");
 
     board_initialized = true;
     m5_chain_captain_set_backlight(0.85f);
+    m5_i2c_scan_bus("after init");
     RG_LOGI("M5Stack Chain Captain power rails (M5PM1 + M5IOE1) initialized.\n");
 }
 
@@ -306,6 +554,15 @@ bool m5_chain_captain_read_battery(rg_battery_t *out)
 {
     if (!board_initialized)
         return false;
+
+    // Repeat the verdict for the first minute, in case the serial capture missed the boot.
+    static int64_t next_diag = 5000000;
+    int64_t now = rg_system_timer();
+    if (now >= next_diag && now < 60000000)
+    {
+        next_diag = now + 10000000;
+        RG_LOGI("%s\n", diag_summary);
+    }
 
     uint8_t buf[2] = {0};
     if (!m5_i2c_read_bytes(M5PM1_ADDR, M5PM1_REG_VBAT_L, buf, 2))
